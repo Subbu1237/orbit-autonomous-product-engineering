@@ -8,7 +8,7 @@ const { runCandidateTests } = require("./sandbox/collection");
 
 const PORT = Number(process.env.PORT || 3000);
 const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, "data");
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT, "data"));
 const STORE = path.join(DATA_DIR, "store.json");
 const PUBLIC_DIR = path.join(ROOT, "public");
 const ROLES = ["requester", "product_manager", "engineer", "admin"];
@@ -16,6 +16,7 @@ const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=u
 
 let state;
 let writeQueue = Promise.resolve();
+let apiQueue = Promise.resolve();
 
 function now() { return new Date().toISOString(); }
 function id(prefix) { return `${prefix}-${crypto.randomUUID().slice(0, 8)}`; }
@@ -23,6 +24,7 @@ function id(prefix) { return `${prefix}-${crypto.randomUUID().slice(0, 8)}`; }
 function audit(request, actor, action, detail) {
   const entry = { id: id("evt"), actor, action, detail, at: now() };
   request.audit.unshift(entry);
+  state.audit.unshift({ requestId: request.id, ...entry });
   return entry;
 }
 
@@ -36,6 +38,30 @@ async function loadState() {
     const parsed = JSON.parse(await fs.readFile(STORE, "utf8"));
     if (parsed.version !== 1 || !Array.isArray(parsed.requests)) throw new Error("Unsupported or invalid data store.");
     parsed.audit = Array.isArray(parsed.audit) ? parsed.audit : [];
+    for (const request of parsed.requests) {
+      request.prdVersions = Array.isArray(request.prdVersions) ? request.prdVersions : [];
+      request.classificationHistory = Array.isArray(request.classificationHistory) ? request.classificationHistory : [{
+        type: request.classification,
+        confidence: request.confidence,
+        rationale: request.rationale,
+        at: request.updatedAt || request.createdAt
+      }];
+      request.conflicts = Array.isArray(request.conflicts) ? request.conflicts : [];
+      request.tickets = Array.isArray(request.tickets) ? request.tickets : [];
+      request.audit = Array.isArray(request.audit) ? request.audit : [];
+      if (request.prd) {
+        request.prd.version = request.prd.version || 1;
+        request.prd.userStories = request.prd.userStories || [];
+        request.prd.functionalRequirements = request.prd.functionalRequirements || [];
+        request.prd.nonFunctionalRequirements = request.prd.nonFunctionalRequirements || [];
+        request.prd.edgeCases = request.prd.edgeCases || [];
+        request.prd.dependencies = request.prd.dependencies || [];
+      }
+      for (const ticket of request.tickets) ticket.prdVersion = ticket.prdVersion || 1;
+      for (const entry of request.audit) {
+        if (!parsed.audit.some(item => item.id === entry.id)) parsed.audit.push({ requestId: request.id, ...entry });
+      }
+    }
     return parsed;
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
@@ -48,7 +74,7 @@ async function loadState() {
 function persist() {
   state.updatedAt = now();
   const serialized = JSON.stringify(state, null, 2);
-  writeQueue = writeQueue.then(async () => {
+  writeQueue = writeQueue.catch(() => {}).then(async () => {
     const temp = `${STORE}.tmp`;
     await fs.writeFile(temp, serialized, "utf8");
     await fs.rename(temp, STORE);
@@ -56,9 +82,23 @@ function persist() {
   return writeQueue;
 }
 
+function serializedApi(req, res, url) {
+  const task = apiQueue.then(async () => {
+    const snapshot = JSON.stringify(state);
+    try {
+      return await api(req, res, url);
+    } catch (error) {
+      state = JSON.parse(snapshot);
+      throw error;
+    }
+  });
+  apiQueue = task.catch(() => {});
+  return task;
+}
+
 function safeRequest(req) {
-  const { id: requestId, title, description, kind, status, classification, confidence, rationale, questions, conversation, investigation, prd, tickets, conflicts, approvals, requester, createdAt, updatedAt, audit: requestAudit } = req;
-  return { id: requestId, title, description, kind, status, classification, confidence, rationale, questions, conversation, investigation, prd, tickets, conflicts, approvals, requester, createdAt, updatedAt, audit: requestAudit };
+  const { id: requestId, title, description, kind, status, classification, confidence, rationale, questions, conversation, investigation, prd, prdVersions, tickets, conflicts, approvals, classificationHistory, requester, createdAt, updatedAt, audit: requestAudit } = req;
+  return { id: requestId, title, description, kind, status, classification, confidence, rationale, questions, conversation, investigation, prd, prdVersions, tickets, conflicts, approvals, classificationHistory, requester, createdAt, updatedAt, audit: requestAudit };
 }
 
 function json(res, status, payload) {
@@ -68,12 +108,28 @@ function json(res, status, payload) {
 
 async function bodyJson(req) {
   let raw = "";
+  let tooLarge = false;
   for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > 1024 * 1024) throw Object.assign(new Error("Request body exceeds 1 MB."), { status: 413 });
+    if (tooLarge) continue;
+    if (raw.length + chunk.length > 1024 * 1024) {
+      tooLarge = true;
+      raw = "";
+    } else {
+      raw += chunk;
+    }
   }
-  try { return raw ? JSON.parse(raw) : {}; }
-  catch { throw Object.assign(new Error("Request body must be valid JSON."), { status: 400 }); }
+  if (tooLarge) throw Object.assign(new Error("Request body exceeds 1 MB."), { status: 413 });
+  try {
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw Object.assign(new Error("Request body must be a JSON object."), { status: 400 });
+    }
+    return parsed;
+  }
+  catch (error) {
+    if (error.status) throw error;
+    throw Object.assign(new Error("Request body must be valid JSON."), { status: 400 });
+  }
 }
 
 function actorFrom(body) {
@@ -94,13 +150,49 @@ function findRequest(requestId) {
 
 function recompute(request) {
   const result = classify(request.description, request.conversation);
+  request.classificationHistory = request.classificationHistory || [];
+  if (request.classification !== result.type
+    || request.confidence !== result.confidence
+    || request.rationale !== result.rationale
+    || request.classificationHistory.length === 0) {
+    request.classificationHistory.unshift({ type: result.type, confidence: result.confidence, rationale: result.rationale, at: now() });
+  }
   request.classification = result.type;
   request.confidence = result.confidence;
   request.rationale = result.rationale;
   request.questions = nextQuestion(request);
-  if (request.questions.length) request.status = "gathering_context";
-  else if (["new", "gathering_context"].includes(request.status)) request.status = "triage_ready";
+  if (["new", "gathering_context", "triage_ready"].includes(request.status)) {
+    request.status = request.questions.length ? "gathering_context" : "triage_ready";
+  }
   request.updatedAt = now();
+}
+
+function findContradictoryRequirement(request, text) {
+  if (!["feature", "enhancement"].includes(request.classification)) return null;
+  const current = text.toLowerCase();
+  if (/\b(conflict|contradict|disagree)\b/.test(current)) {
+    return request.conversation.find(message => message.type === "user" && message.text !== text)?.text || request.description;
+  }
+  const hasInclude = /\b(include|including|must contain|keep)\b/.test(current);
+  const hasExclude = /\b(exclude|excluding|must not contain|omit)\b/.test(current);
+  if (hasInclude === hasExclude) return null;
+  const topics = ["account", "report", "customer", "agent", "field", "metric", "adjustment", "data"];
+  const currentTopics = topics.filter(topic => current.includes(topic));
+  for (const previous of request.conversation.filter(message => message.type === "user")) {
+    const earlier = previous.text.toLowerCase();
+    const opposite = hasInclude
+      ? /\b(exclude|excluding|must not contain|omit)\b/.test(earlier)
+      : /\b(include|including|must contain|keep)\b/.test(earlier);
+    if (opposite && currentTopics.some(topic => earlier.includes(topic))) return previous.text;
+  }
+  return null;
+}
+
+function archivePrd(request) {
+  if (!request.prd) return;
+  request.prdVersions = request.prdVersions || [];
+  request.prdVersions.push(JSON.parse(JSON.stringify(request.prd)));
+  request.prd = null;
 }
 
 async function api(req, res, url) {
@@ -125,9 +217,11 @@ async function api(req, res, url) {
       conversation: [{ id: id("msg"), actor, role, text, at: now(), type: "user" }],
       investigation: null,
       prd: null,
+      prdVersions: [],
       tickets: [],
       conflicts: [],
       approvals: [],
+      classificationHistory: [],
       requester: actor,
       createdAt: now(),
       updatedAt: now(),
@@ -136,7 +230,6 @@ async function api(req, res, url) {
     recompute(request);
     audit(request, actor, "intake_created", `Initial classification: ${request.classification}.`);
     state.requests.unshift(request);
-    state.audit.unshift({ requestId: request.id, actor, action: "intake_created", at: now() });
     await persist();
     return json(res, 201, { request: safeRequest(request) });
   }
@@ -151,10 +244,16 @@ async function api(req, res, url) {
       if (request.status === "closed") throw Object.assign(new Error("This request is closed. Reopen it before adding information."), { status: 409 });
       request.conversation.push({ id: id("msg"), actor, role, text, at: now(), type: "user" });
       audit(request, actor, "context_added", text);
-      if (/conflict|contradict|disagree/i.test(text) && request.classification === "feature") {
-        request.conflicts.push({ id: id("conflict"), statement: text, status: "unresolved", raisedBy: actor, at: now() });
+      const conflictingStatement = findContradictoryRequirement(request, text);
+      if (conflictingStatement) {
+        request.conflicts.push({ id: id("conflict"), statement: text, conflictsWith: conflictingStatement, status: "unresolved", raisedBy: actor, at: now() });
         request.status = "blocked_on_conflict";
         audit(request, actor, "conflict_detected", "A stakeholder input may conflict with an existing decision; agreed content was preserved.");
+      }
+      if (request.prd) {
+        archivePrd(request);
+        request.status = "gathering_context";
+        audit(request, actor, "prd_invalidated", "New context invalidated the active PRD draft/approval; a new version requires review.");
       }
       recompute(request);
       if (request.conflicts.some(item => item.status === "unresolved")) request.status = "blocked_on_conflict";
@@ -166,6 +265,7 @@ async function api(req, res, url) {
     if (action === "investigate") {
       requireRole(role, ["engineer"]);
       if (request.classification !== "bug") throw Object.assign(new Error("Investigation is available for requests currently classified as bugs."), { status: 409 });
+      if (request.investigation) throw Object.assign(new Error("An investigation already exists. Review its evidence rather than replacing it."), { status: 409 });
       request.investigation = makeInvestigation(request, body.mode || "standard");
       request.status = "investigating";
       audit(request, actor, "investigation_started", "Sandbox investigation started; no production systems were accessed.");
@@ -175,6 +275,7 @@ async function api(req, res, url) {
     if (action === "propose_fix") {
       requireRole(role, ["engineer"]);
       if (!request.investigation) throw Object.assign(new Error("Investigate the issue before proposing a fix."), { status: 409 });
+      if (request.investigation.proposedFix) throw Object.assign(new Error("A proposed fix already exists; it cannot be replaced without a new reviewed investigation."), { status: 409 });
       if (request.questions.length) throw Object.assign(new Error("Resolve the current evidence questions before proposing a fix."), { status: 409 });
       if (!request.investigation.fixture) throw Object.assign(new Error("No matching local sample fixture is available for a validated fix proposal."), { status: 409 });
       request.investigation.proposedFix = {
@@ -191,6 +292,7 @@ async function api(req, res, url) {
     if (action === "run_tests") {
       requireRole(role, ["engineer"]);
       if (!request.investigation || !request.investigation.proposedFix) throw Object.assign(new Error("Propose a sandbox fix before running the validation suite."), { status: 409 });
+      if (request.investigation.proposedFix.state !== "awaiting_tests") throw Object.assign(new Error("This proposal has already been validated or rejected; repeated runs require a revised proposal."), { status: 409 });
       const validation = runCandidateTests(request.investigation.proposedFix.strategy);
       request.investigation.testRuns = request.investigation.testRuns || [];
       const run = { id: id("test"), result: validation.passed ? "passed" : "failed", at: now(), cases: validation.cases };
@@ -212,7 +314,9 @@ async function api(req, res, url) {
       requireRole(role, ["product_manager"]);
       if (request.classification !== "feature" && request.classification !== "enhancement") throw Object.assign(new Error("A product requirement must be classified before generating a PRD."), { status: 409 });
       if (request.conflicts.some(item => item.status === "unresolved")) throw Object.assign(new Error("Resolve stakeholder conflicts before generating a PRD."), { status: 409 });
+      if (request.prd) throw Object.assign(new Error("A PRD already exists for the current context. Add new information to create a reviewed revision."), { status: 409 });
       request.prd = makePrd(request);
+      request.prd.version = (request.prdVersions || []).length + 1;
       request.status = "prd_draft";
       audit(request, actor, "prd_generated", "Draft PRD generated from confirmed context; unresolved items remain explicit.");
       await persist();
@@ -221,7 +325,9 @@ async function api(req, res, url) {
     if (action === "approve_prd") {
       requireRole(role, ["product_manager"]);
       if (!request.prd) throw Object.assign(new Error("Generate a PRD draft before requesting approval."), { status: 409 });
-      if (body.decision !== "reject" && request.questions.length) throw Object.assign(new Error("Resolve the current context questions before approving this PRD."), { status: 409 });
+      if (!["approve", "reject"].includes(body.decision)) throw Object.assign(new Error("Decision must be approve or reject."), { status: 400 });
+      if (request.prd.approval !== "pending") throw Object.assign(new Error("This PRD version already has a decision recorded."), { status: 409 });
+      if (body.decision !== "reject" && (request.questions.length || request.prd.openQuestions.length)) throw Object.assign(new Error("Resolve the open questions before approving this PRD."), { status: 409 });
       if (body.decision !== "reject" && request.conflicts.some(item => item.status === "unresolved")) throw Object.assign(new Error("Resolve stakeholder conflicts before approving this PRD."), { status: 409 });
       const decision = body.decision === "reject" ? "rejected" : "approved";
       request.approvals.push({ actor, decision, at: now(), note: String(body.note || "").slice(0, 300) });
@@ -234,6 +340,9 @@ async function api(req, res, url) {
     if (action === "create_ticket") {
       requireRole(role, ["product_manager", "engineer"]);
       if (!request.prd || request.prd.approval !== "approved") throw Object.assign(new Error("An approved PRD is required before creating an engineering ticket."), { status: 409 });
+      if (request.tickets.some(ticket => ticket.prdVersion === request.prd.version)) {
+        throw Object.assign(new Error("A ticket already exists for this approved PRD version."), { status: 409 });
+      }
       const ticket = makeTicket(request);
       request.tickets.push(ticket);
       request.status = "ticket_open";
@@ -253,7 +362,7 @@ async function api(req, res, url) {
       conflict.resolvedBy = actor;
       conflict.resolvedAt = now();
       request.conversation.push({ id: id("msg"), actor, role, text: `Decision recorded: ${resolution}`, at: now(), type: "decision" });
-      if (!request.conflicts.some(item => item.status === "unresolved")) request.status = request.prd ? "prd_draft" : "gathering_context";
+      if (!request.conflicts.some(item => item.status === "unresolved")) request.status = request.prd ? "prd_draft" : (request.questions.length ? "gathering_context" : "triage_ready");
       audit(request, actor, "conflict_resolved", resolution);
       await persist();
       return json(res, 200, { request: safeRequest(request) });
@@ -266,14 +375,16 @@ async function api(req, res, url) {
       if (!allowed.includes(body.status)) throw Object.assign(new Error("Ticket status must be open, in_progress, blocked or done."), { status: 400 });
       ticket.status = body.status;
       ticket.updatedAt = now();
-      request.status = body.status === "done" ? "awaiting_requester_validation" : "ticket_open";
+      request.status = request.tickets.every(item => item.status === "done") ? "awaiting_requester_validation" : "ticket_open";
       audit(request, actor, "ticket_status_changed", `Ticket is now ${body.status}.`);
       await persist();
       return json(res, 200, { request: safeRequest(request) });
     }
     if (action === "confirm_outcome") {
       requireRole(role, ["requester"]);
-      const successful = body.successful === true;
+      if (request.status !== "awaiting_requester_validation") throw Object.assign(new Error("The requester can validate an outcome only after delivery is ready for validation."), { status: 409 });
+      if (typeof body.successful !== "boolean") throw Object.assign(new Error("successful must be a boolean."), { status: 400 });
+      const successful = body.successful;
       request.status = successful ? "closed" : "reopened";
       audit(request, actor, successful ? "outcome_confirmed" : "issue_reopened", successful ? "Requester confirmed the outcome addresses the original problem." : "Requester reported that the issue remains; follow-up is required.");
       await persist();
@@ -287,7 +398,13 @@ async function api(req, res, url) {
 async function serveFile(res, pathname) {
   const docs = new Set(["/README.md", "/ARCHITECTURE.md", "/DECISIONS.md", "/EVALUATION.md", "/LIMITATIONS.md"]);
   const isDoc = docs.has(pathname);
-  const requested = pathname === "/" ? "index.html" : decodeURIComponent(pathname.slice(1));
+  let requested;
+  try { requested = pathname === "/" ? "index.html" : decodeURIComponent(pathname.slice(1)); }
+  catch {
+    res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Invalid path.");
+    return;
+  }
   const base = isDoc ? ROOT : PUBLIC_DIR;
   const file = path.resolve(base, requested);
   if (!file.startsWith(`${base}${path.sep}`)) {
@@ -309,7 +426,7 @@ async function main() {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     try {
-      if (url.pathname.startsWith("/api/")) await api(req, res, url);
+      if (url.pathname.startsWith("/api/")) await serializedApi(req, res, url);
       else if (req.method === "GET") await serveFile(res, url.pathname);
       else json(res, 405, { error: "Method not allowed." });
     } catch (error) {
@@ -318,7 +435,7 @@ async function main() {
       if (!res.headersSent) json(res, status, { error: status === 500 ? "The request could not be completed. Check the server log." : error.message });
     }
   });
-  server.listen(PORT, () => console.log(`Orbit is available at http://localhost:${PORT}`));
+  server.listen(PORT, "127.0.0.1", () => console.log(`Orbit is available at http://localhost:${PORT}`));
 }
 
 main().catch(error => { console.error("Startup failed:", error); process.exitCode = 1; });

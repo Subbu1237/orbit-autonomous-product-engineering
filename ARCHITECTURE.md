@@ -12,15 +12,15 @@
 
 1. Intake stores the request and immediately classifies it with an explanation.
 2. The engine selects questions from request type and evidence already present in all messages.
-3. New stakeholder information is appended, never substituted; classification and missing questions are recomputed.
+3. New stakeholder information is appended, never substituted; classification, decision history and missing questions are recomputed. New information archives and invalidates any active PRD approval.
 4. Bug requests can enter a sandbox-only investigation, propose an isolated change and run fixtures. Passing tests still stops at human review; failure rejects the change and raises escalation evidence.
-5. Feature/enhancement requests can produce a PRD draft with alternatives, success measures, acceptance criteria and open questions. Product-manager approval gates ticket drafting.
+5. Feature/enhancement requests can produce a PRD draft with captured requirements, alternatives, success measures, acceptance criteria and open questions. Numeric baseline and target evidence is retained with its unverified/unapproved status; unresolved questions block approval. Product-manager approval gates ticket drafting.
 6. Stakeholder conflict sets a blocked status. Only a product-manager role can record a resolution; the original statements remain in the conversation and audit.
 7. Tickets can move through open/in-progress/blocked/done. The requester can confirm or reopen the outcome.
 
 ## Trust boundaries and authorization
 
-The API validates roles for sensitive workflow operations. **The role is supplied by the demo browser and is not an authenticated identity**; a production system must derive it from a trusted identity/session, scope records by tenant, and enforce authorization in the integration service. No endpoint integrates with real production systems. Investigation and test runs use explicitly synthetic fixtures.
+The API validates roles for sensitive workflow operations and binds to `127.0.0.1`. **The role is supplied by the demo browser and is not an authenticated identity**; a production system must derive it from a trusted identity/session, scope records by tenant, and enforce authorization in the integration service. No endpoint integrates with real production systems. Investigation and test runs use explicitly synthetic fixtures.
 
 ## Production evolution
 

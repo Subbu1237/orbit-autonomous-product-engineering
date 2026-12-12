@@ -2,14 +2,14 @@
 
 ## Focused automated tests
 
-Run `npm test`. The current Node test suite covers provisional classification and contextual follow-ups for the ambiguous dashboard report, policy-driven reclassification, preserving unknown PRD metrics, sandbox safety disclosure, and ticket acceptance criteria/dependencies.
+Run `npm.cmd test` on Windows. The Node test suite covers representative classifications, context follow-ups including missing numeric goals, PRD preservation of stakeholder constraints and metric provenance, executable sandbox assertions, API validation and permissions, workflow idempotency, conflict handling, PRD revisions, ticket lifecycle, persistence across restart, concurrent intake, static-file traversal protection, and malformed/oversized payloads.
 
 ## Assignment scenario checks
 
 | Scenario | Expected behavior | Demo check |
 |---|---|---|
 | Ambiguous collection dashboard bug | Bug is provisional; asks for metric, expected/actual, timeframe and safe evidence; investigation states it has no production access. | Create Scenario 01 and inspect classification/questions; switch to Engineer and investigate. |
-| Agent productivity request | Does not invent a solution, user segment or numeric target; PRD lists alternatives, criteria and open questions. | Create Scenario 02, generate PRD as Product manager; inspect pending baseline and target. |
+| Agent productivity request | Does not invent a solution or numeric target; asks for missing numeric metrics and preserves provided constraints, baseline and proposed target with their evidence status. | Create Scenario 02, generate PRD as Product manager; inspect metrics, constraints, and any open questions. |
 | Calling after 7 PM | Investigates possible policy/config before a fix; approved policy context changes category to configuration. | Create Scenario 03 and reply: “The approved compliance policy requires calls to stop at 7 PM in this timezone.” |
 | Contradictory stakeholders | Both statements remain visible; request blocks until a Product manager records an explicit resolution. | Create Scenario 04; resolve conflict and verify prior comment remains. |
 | Failed tests | Proposed fix is rejected, failed evidence remains visible, and status escalates without a success-shaped fallback. | Create Scenario 05; investigate, propose fix, run tests; fixture failure is expected. |

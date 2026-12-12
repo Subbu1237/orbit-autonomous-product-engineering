@@ -12,9 +12,9 @@ Requirements: Node.js 18 or newer. There are no third-party dependencies.
 npm.cmd start
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Set `PORT` to use another port. The app persists requests and workflow state in `data/store.json`; that file is created on first run. Keep it private and do not put real customer data in this demo.
+Open [http://localhost:3000](http://localhost:3000). Set `PORT` to use another port. The app persists requests and workflow state in `data/store.json`; that file is created on first run. Set `DATA_DIR` to use a separate data directory for tests. Keep it private and do not put real customer data in this demo. The server binds to loopback only.
 
-Run the focused engine tests:
+Run the unit and isolated API test suites:
 
 ```powershell
 npm.cmd test
@@ -39,7 +39,7 @@ A short failed-resolution walkthrough and its Playwright script are included as 
 - **Requirement intake:** question selection uses the request category and missing evidence, not a fixed form. Replies are remembered and classification is recalculated from the complete conversation.
 - **Classification:** one explainable local rule engine distinguishes bug, feature, enhancement, configuration, duplicate and undetermined. Confidence is displayed as provisional; the rationale accompanies the result.
 - **Bug path:** sandbox investigation records evidence sources, hypotheses and missing evidence. A proposed fix is isolated and cannot be promoted. Test failure is a blocking outcome; success still requires human review.
-- **Product path:** generated PRDs preserve open questions, alternative approaches, acceptance criteria, metrics, and decisions. Unknown baselines remain explicitly pending. Human approval is required before a ticket draft can be created.
+- **Product path:** generated PRDs preserve confirmed constraints, edge cases, dependencies, numeric baseline/target evidence, open questions, alternatives, acceptance criteria, and decisions. Unverified or unapproved metric evidence is labeled; unresolved questions block approval and ticket drafting.
 - **Ownership:** ticket drafts have status and dependency fields. Requesters can validate or reopen a delivered outcome. All decisions and actions have actor and time in the request audit.
 - **Memory:** state survives application restarts in a workspace-local JSON file. Historical issue/document search, model training and cross-organization memory are not connected in this demo.
 - **Observability and failure handling:** API errors return explicit status and a useful message; unexpected errors are logged server-side. JSON persistence uses a serialized write queue and atomic rename.
